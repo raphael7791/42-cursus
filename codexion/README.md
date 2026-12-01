@@ -28,7 +28,7 @@ make            # builds ./codexion (cc -Wall -Wextra -Werror -pthread)
            time_to_refactor number_of_compiles_required dongle_cooldown fifo|edf
 ```
 
-Every argument is mandatory. Numbers must be non-negative integers that fit in an `int`,
+Every argument is mandatory. Numbers must be plain digits (no sign, no spaces) that fit in an `int`,
 `number_of_coders` must be at least 1, and the scheduler must be exactly `fifo` or `edf`.
 Any other input prints a usage message and exits with status 1.
 

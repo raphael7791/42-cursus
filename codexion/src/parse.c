@@ -14,7 +14,7 @@
 #include <limits.h>
 #include <string.h>
 
-/* Accepts only [+]digits, rejects empty strings, signs '-' and overflow. */
+/* Accepts only digits, rejects empty strings, signs and overflow. */
 static int	parse_num(char *s, long *out)
 {
 	long	v;
@@ -22,8 +22,6 @@ static int	parse_num(char *s, long *out)
 
 	i = 0;
 	v = 0;
-	if (s[i] == '+')
-		i++;
 	if (!s[i])
 		return (0);
 	while (s[i])

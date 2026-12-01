@@ -367,3 +367,114 @@ C'est la **table des matières** des fonctions. Ils permettent à un `.c` d'appe
 
 À retenir : `t_sim` contient tout. Les codeurs (threads) se partagent les dongles, et chaque
 dongle a une file d'attente faite de tickets `t_req`.
+
+## 12. Explications pas à pas (session du 01/12)
+
+### `cleanup_sim` (`main.c`) : le ménage de fin
+
+Elle rend tout ce que `init_sim` a réservé : chaque `malloc` a son `free`, chaque
+`pthread_*_init` a son `pthread_*_destroy`.
+
+1. Pour chaque dongle : détruire son mutex, libérer sa file (`queue.data`).
+2. Pour chaque coder : détruire son mutex et sa condition variable.
+3. Libérer les tableaux `dongles` et `coders` (après les boucles : on vide les tiroirs
+   avant de jeter le meuble), puis détruire `sim->lock`.
+
+`dongles_ready` / `coders_ready` comptent ce qui a **vraiment** été initialisé. Si l'init
+échoue au 3ᵉ dongle, `dongles_ready = 2` et on ne détruit que ces 2-là.
+`cleanup_sim` est appelée après les `pthread_join` : plus aucun thread n'utilise les
+mutex quand on les détruit.
+
+### `t_conf cf` : la configuration
+
+Les 8 arguments convertis en nombres (`n`, `burnout`, `compile`, `debug`, `refactor`,
+`required`, `cooldown`, `edf`). Rempli une fois par `parse_args`, ensuite seulement lu :
+pas besoin de mutex.
+
+`dongle_cooldown` : après avoir été rendu, un dongle reste indisponible pendant ce temps.
+`free_at = heure de rendu + cooldown`.
+
+### `t_sim` : toute la simulation
+
+- `cf` : les réglages.
+- `start` : heure de début ; chaque log affiche `now_ms() - start`.
+- `stop` : 0 = ça tourne, 1 = fini.
+- `ticket` : compteur d'arrivée des demandes (ordre FIFO).
+- `lock` : protège `printf`, `stop` et `ticket`.
+- `monitor` : l'identifiant (`pthread_t`) du thread surveillant.
+- `coders` / `dongles` : les tableaux des acteurs.
+- `dongles_ready` / `coders_ready` : pour le ménage.
+
+### Mutex ≠ dongle
+
+« Tenir le verrou » et « tenir le dongle » sont deux choses différentes.
+- **Le mutex** : tenu quelques microsecondes, le temps de lire/écrire des variables.
+- **Le dongle** : tenu (`taken = 1`) pendant tout le compile.
+
+Image : le dongle est une salle de réunion, le mutex est le stylo du planning. On prend
+le stylo, on écrit « réservé », on repose le stylo, puis on occupe la salle.
+
+### `coder.c` : la vie d'un coder
+
+`coder_routine` : la boucle de chaque thread coder.
+« Tant que la simulation n'est pas finie : je prends mes 2 dongles, je compile, je
+débugge, je refactore, et je recommence. »
+
+`t_coder *c; c = arg;` : `pthread_create` passe le coder sous forme de `void *`
+(un colis anonyme) ; on lui redonne son vrai type pour pouvoir écrire `c->id`, etc.
+
+`compile` :
+1. noter l'heure de début (`last_compile`) — sous `c->lock` car le monitor la lit ;
+2. afficher `is compiling` ;
+3. attendre `time_to_compile` ;
+4. `compiles++` — sous `c->lock` aussi ;
+5. rendre les 2 dongles (`release_dongles`).
+
+`c->sim->cf.compile` se lit comme un chemin : mon coder → la simulation → la config →
+`time_to_compile`. `->` pour un pointeur, `.` pour une structure rangée directement.
+
+### `log.c` et `time.c`
+
+- `log.c` : l'affichage (`log_state`), plus 3 fonctions qui utilisent le même verrou
+  `sim->lock` : `is_stopped`, `next_ticket`, `stop_sim`.
+  `401 1 is debugging` = à 401 ms, le coder 1 commence à débugger.
+- `time.c` : tout ce qui touche au temps : `now_ms` (l'heure en ms), `sleep_ms`
+  (attendre X ms), `to_timespec`.
+
+`to_timespec` : `pthread_cond_timedwait` veut dire « je dors jusqu'à ce qu'on me
+réveille, ou au plus tard jusqu'à telle heure » (un réveil). Elle veut l'heure en
+secondes + nanosecondes, pas en ms. Donc on traduit :
+`5250 ms → 5 s + 250 000 000 ns`.
+
+### `dongle.c` : obtenir ses dongles
+
+| Fonction | Rôle |
+|---|---|
+| `enqueue` | je m'inscris dans la file de mes 2 dongles (je prends un ticket) |
+| `is_free` | ce dongle est-il libre (pas pris + cooldown fini) ? |
+| `blocked_by` | ai-je le droit de passer sans gêner un voisin prioritaire ? |
+| `try_take` | j'essaie de prendre les 2 dongles d'un coup |
+| `take_dongles` | je répète `try_take` jusqu'à réussir, en dormant entre deux essais |
+
+**`enqueue`** remplit un ticket `req` :
+- `id` : qui je suis ;
+- `seq` : mon numéro d'arrivée ;
+- `key` : ma priorité. En fifo, `key = 0` pour tous, donc `seq` décide. En edf,
+  `key = last_compile + burnout` = l'heure de mon burnout (ex : 1000 + 800 = 1800).
+  La plus petite `key` passe en premier : le plus pressé d'abord.
+
+Le même ticket va dans la file des 2 dongles, sous `lock_hood`.
+
+**`is_free`** : `!d->taken && now >= d->free_at`.
+Rendu à 200 avec cooldown 50 → `free_at = 250` ; à 230 pas libre, à 260 libre.
+
+**`try_take`** : tout se passe sous verrou. Je vérifie que les 2 dongles sont libres et
+que je ne double personne (`blocked_by`) ; si oui, je sors des files et je mets
+`taken = 1` sur les deux. Grâce au verrou, deux voisins ne peuvent pas voir le même
+dongle libre et le prendre tous les deux.
+
+**`take_dongles`** : « j'essaie ; si ça marche j'affiche 2 fois `has taken a dongle` et
+je pars compiler ; sinon je dors jusqu'à ce qu'un voisin me réveille ». Le coder ne
+garde jamais 1 dongle en attendant l'autre : c'est ce qui empêche le deadlock.
+
+Reste à voir : `blocked_by` (le backfilling), `sync.c`, `heap.c`, `monitor.c`.

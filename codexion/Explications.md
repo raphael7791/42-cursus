@@ -932,3 +932,25 @@ Dans codexion, c'est pareil : un coder qui veut afficher pendant qu'un autre aff
 reste coincé dans `pthread_mutex_lock(&sim->lock)` jusqu'à l'`unlock` de l'autre.
 
 `log.c` est terminé. Prochaines étapes : `monitor.c`, puis `sync.c` (`wait_event`).
+
+### Pourquoi le fichier s'appelle `log.c`
+
+« Log » = **journal** (du *logbook*, le journal de bord des bateaux) : la liste de ce qui
+s'est passé, avec l'heure. « Logger » = écrire une ligne dans le journal. Les lignes du
+programme (`201 1 is debugging` = une heure + un événement) sont des logs ; le sujet les
+appelle ainsi. Le fichier porte le nom de sa fonction principale, `log_state`.
+
+### Les 4 fonctions de `log.c` utilisent le MÊME verrou
+
+```c
+is_stopped   →  pthread_mutex_lock(&sim->lock);
+next_ticket  →  pthread_mutex_lock(&sim->lock);
+log_state    →  pthread_mutex_lock(&sim->lock);
+stop_sim     →  pthread_mutex_lock(&sim->lock);
+```
+Un seul `sim`, donc un seul `sim->lock`. C'est pour ça qu'elles sont rangées ensemble.
+
+Piège : `stop_sim` utilise **2 sortes** de verrous :
+- d'abord **`sim->lock`** (afficher `burned out`, mettre `stop = 1`), comme les 3 autres ;
+- puis sa boucle appelle `wake_coder`, qui prend **`c->lock`, le verrou de chaque
+  coder** — un verrou différent, utilisé dans `sync.c`, pas dans `log.c`.

@@ -478,3 +478,193 @@ je pars compiler ; sinon je dors jusqu'à ce qu'un voisin me réveille ». Le co
 garde jamais 1 dongle en attendant l'autre : c'est ce qui empêche le deadlock.
 
 Reste à voir : `blocked_by` (le backfilling), `sync.c`, `heap.c`, `monitor.c`.
+
+## 13. Explications pas à pas (session du 02/12) : `time.c` et `log.c`
+
+### Les unités de temps
+
+```
+1 seconde      = 1 000 millisecondes (ms)
+1 milliseconde = 1 000 microsecondes (µs)
+1 milliseconde = 1 000 000 nanosecondes (ns)
+```
+
+Règle : **vers une unité plus petite → multiplier, vers une plus grande → diviser.**
+(2 m = 2000 mm ; 3000 ms = 3 s.)
+
+Tout le programme compte en **ms**. On ne convertit qu'aux « frontières », quand une
+fonction du système impose son format :
+- `gettimeofday` donne secondes + µs → `now_ms` convertit en ms ;
+- `pthread_cond_timedwait` veut secondes + ns → `to_timespec` convertit depuis les ms ;
+- `usleep` veut des µs → on écrit `500` (= 0,5 ms).
+
+### `time.c`
+
+**`now_ms`** : l'heure en ms.
+
+`struct timeval` n'est **pas** à nous : elle est définie par le système (`<sys/time.h>`).
+On crée une variable vide, `gettimeofday` la remplit (on passe `&tv` pour qu'elle
+puisse écrire dedans), comme un formulaire qu'on tend à quelqu'un.
+
+```c
+struct timeval { long tv_sec; long tv_usec; };   // fournie par le système
+```
+
+`gettimeofday` donne le temps écoulé depuis le 1er janvier 1970 (un compteur). Seule la
+**différence** compte : les logs affichent `now_ms() - sim->start`, donc on part de 0.
+
+```c
+return (tv.tv_sec * 1000L + tv.tv_usec / 1000);
+// 5 s × 1000 = 5000 ms ; 250 000 µs / 1000 = 250 ms ; total = 5250 ms
+```
+Le `L` force le calcul en `long` (le nombre de secondes depuis 1970 est très grand).
+
+**`sleep_ms`** : faire attendre un coder pendant X ms (compile, debug, refactor : dans la
+simulation, ces actions = attendre). Particularité : si la simulation s'arrête pendant
+l'attente, elle arrête d'attendre tout de suite.
+
+```c
+end = now_ms() + ms;                        // l'heure de fin
+while (now_ms() < end && !is_stopped(sim))  // tant que pas l'heure ET pas arrêté
+    usleep(500);                            // mini-dodo de 0,5 ms, puis je revérifie
+```
+La boucle s'arrête dès qu'une des deux conditions devient fausse.
+
+`usleep` : fonction **du système** (`<unistd.h>`, autorisée par le sujet). Elle met en
+pause **seulement le thread qui l'appelle**, sans consommer de processeur ; les autres
+continuent. Sans `usleep`, la boucle vérifierait l'heure des millions de fois par
+seconde (processeur à 100 %, tout ralentit). Image : attendre un bus en jetant un œil
+toutes les 30 secondes au lieu de fixer la route sans cligner des yeux.
+
+Pourquoi pas `usleep(200000)` d'un coup ? Pour s'arrêter vite en cas de burnout, et
+pour être précis (un long `usleep` dort souvent un peu trop).
+
+**`to_timespec`** : traduire des ms au format `struct timespec` (secondes + ns), le seul
+format accepté par `pthread_cond_timedwait`. `timespec` est aussi définie par le système.
+
+```c
+ts->tv_sec = ms / 1000;                  // 5250 / 1000 = 5 s
+ts->tv_nsec = (ms % 1000) * 1000000L;    // reste 250 ms × 1 000 000 = 250 000 000 ns
+```
+`%` donne le reste de la division (comme « 125 min = 2 h et 5 min »).
+
+**Pourquoi `timespec` ? `sleep_ms` vs `wait_event`.** `to_timespec` est utilisée par
+`wait_event` (dans `sync.c`, pas dans `time.c` : `time.c` fournit l'outil, `sync.c`
+s'en sert).
+- `sleep_ms` : on **sait** combien de temps attendre (minuteur de cuisine).
+- `wait_event` : on attend ses dongles sans savoir **quand** le voisin les rendra (attendre
+  un colis). Le coder dort vraiment et est réveillé soit par le voisin qui rend un
+  dongle, soit par un réveil réglé à la fin du cooldown — car à la fin d'un cooldown,
+  **personne** ne le réveillerait. Avec `sleep_ms`, il devrait verrouiller les dongles
+  toutes les 0,5 ms pour vérifier : des milliers de verrouillages inutiles.
+
+### Le mutex : la notion générale
+
+Un **mutex** (`pthread_mutex_t`) est un **verrou** : une petite case en mémoire qui dit
+LIBRE ou PRIS, plus la liste des threads qui attendent. C'est une **struct du système**
+(`<pthread.h>`) : on ne regarde jamais dedans, on l'utilise seulement avec ses
+fonctions (comme une télécommande) :
+
+```c
+pthread_mutex_init(&lock, NULL);   // créer
+pthread_mutex_lock(&lock);         // prendre (ou être bloqué si PRIS)
+pthread_mutex_unlock(&lock);       // rendre (un thread qui attendait peut entrer)
+pthread_mutex_destroy(&lock);      // détruire
+```
+
+Image : **la clé des toilettes** du café. Une seule personne l'a ; les autres attendent.
+
+```
+           sim->lock   Coder 1                   Coder 2
+temps 0    LIBRE       lock() → PRIS, entre
+temps 1    PRIS        printf("200 1 ...")       lock() → bloqué
+temps 2    LIBRE       unlock()                  (attend…)
+temps 3    PRIS                                  débloqué, entre, printf
+temps 4    LIBRE                                 unlock()
+```
+
+**Pourquoi une fonction du système ?** Un simple `int occupe` ne marche pas :
+```c
+if (occupe == 0)   // 1. je regarde
+    occupe = 1;    // 2. je prends
+```
+Deux threads peuvent « regarder » en même temps, voir 0 tous les deux, et entrer tous
+les deux : c'est une **race condition**. Le système utilise une instruction spéciale du
+processeur qui fait « regarder ET prendre » en un seul geste impossible à couper, et
+sait endormir/réveiller les threads qui attendent. Impossible en C normal.
+
+Les mutex sont utilisés dans **tout programme avec des threads**, dans tous les langages
+(`threading.Lock` en Python, `std::mutex` en C++…). Pas besoin sans threads
+(push_swap, get_next_line…).
+
+**Les 3 sortes de verrous du projet** (un mutex protège n'importe quelle variable
+partagée, pas seulement les dongles) :
+
+| Verrou | Il protège | Lié aux dongles ? |
+|---|---|---|
+| `d->lock` (un par dongle) | `taken`, `free_at`, la file | oui |
+| `c->lock` (un par coder) | `last_compile`, `compiles`, `wake` | non |
+| `sim->lock` (un seul) | `stop`, `ticket`, l'affichage | non |
+
+`c` et `d` sont juste des noms courts : `c` = un coder (`t_coder *`), `d` = un dongle
+(`t_dongle *`). Les vrais coders et dongles sont dans les tableaux `sim->coders` et
+`sim->dongles`, créés par `malloc` dans `init_sim`. Prendre un dongle, ce n'est pas
+`pthread_mutex_lock` : c'est mettre `taken = 1` ; `d->lock` protège juste ce moment.
+
+### `log.c` : ce qui est partagé par tous les threads
+
+Rôle : s'occuper de 3 choses partagées, toutes protégées par **`sim->lock`** :
+1. l'affichage (`printf`) : sinon deux lignes peuvent se mélanger
+   (`200 1 is com203 2 is debuggingpiling`) ;
+2. le drapeau `stop` ;
+3. le compteur de tickets.
+
+Rappel des champs de `t_sim` utilisés :
+```c
+struct s_sim
+{
+    long            start;   // heure de début
+    int             stop;    // 0 = ça tourne, 1 = fini
+    long            ticket;  // le distributeur de tickets
+    pthread_mutex_t lock;    // la clé
+    ...
+};
+```
+`sim->lock` est créé dans `init_sim` (`pthread_mutex_init`), utilisé dans `log.c`,
+détruit dans `cleanup_sim` (`pthread_mutex_destroy`).
+
+`401 1 is debugging` = à 401 ms depuis le début, le coder 1 commence à débugger.
+
+**`is_stopped`** : « la simulation **entière** est-elle finie ? » (0 = non, 1 = oui ; elle
+ne dit pas pourquoi).
+
+```c
+pthread_mutex_lock(&sim->lock);    // protection ON
+stop = sim->stop;                  // le VRAI travail : lire 0 ou 1
+pthread_mutex_unlock(&sim->lock);  // protection OFF
+return (stop);
+```
+- Piège : 2 `stop` différents. `int stop` = variable **locale** ; `sim->stop` = champ
+  **partagé**.
+- Pourquoi le verrou ? Le monitor **écrit** `stop = 1` pendant que les coders le
+  **lisent**. Sans verrou, le résultat n'est pas garanti : un coder pourrait ne jamais
+  voir le `1` et tourner pour toujours.
+- Pourquoi recopier ? Il faut **rendre la clé avant le `return`**. Avec
+  `return (sim->stop);` directement, la clé ne serait jamais rendue : tout le monde
+  bloqué.
+- Image : je prends la clé du tableau d'affichage, je note sur mon papier, je rends la
+  clé, je donne mon papier.
+
+**`next_ticket`** : le distributeur de tickets de la boulangerie. En fifo, ce numéro
+décide qui passe en premier.
+
+```c
+pthread_mutex_lock(&sim->lock);
+ticket = sim->ticket++;     // je prends le numéro actuel, PUIS le distributeur avance
+pthread_mutex_unlock(&sim->lock);
+return (ticket);
+```
+Distributeur à 5 → je reçois 5, il passe à 6. Sans verrou, deux coders pourraient
+recevoir tous les deux le 5.
+
+Reste à voir dans `log.c` : `log_state`, `stop_sim`.

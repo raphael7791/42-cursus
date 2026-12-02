@@ -1010,3 +1010,102 @@ make
 ./codexion 5 3000 200 200 200 10 800 fifo    # avant la modif, puis après
 ```
 L'argument reste `fifo`, comme dans l'exemple de la fiche.
+
+## 16. Fiche soutenance : le projet en grandes lignes
+
+### Le projet en 5 phrases
+
+1. `n` coders sont assis autour d'une table ronde, avec **un dongle entre chaque paire
+   de voisins** (donc `n` dongles).
+2. Chaque coder est **un thread** qui tourne en boucle : **prendre ses 2 dongles →
+   compiler → les rendre → débugger → refactorer**.
+3. Un coder qui n'a pas **commencé** à compiler depuis `time_to_burnout` ms fait un
+   **burnout** : la simulation s'arrête. Elle s'arrête aussi quand tous ont compilé
+   `number_of_compiles_required` fois.
+4. Un dongle rendu reste indisponible pendant `dongle_cooldown` ms. Quand plusieurs
+   coders veulent le même dongle, une **file de priorité** (heap) décide : `fifo` =
+   premier arrivé, `edf` = celui dont le burnout est le plus proche.
+5. Un **thread monitor** surveille tout le monde et affiche le burnout en moins de 10 ms ;
+   les **mutex** empêchent deux threads de modifier la même donnée en même temps.
+
+### Fichier par fichier, fonction par fonction
+
+**`codexion.h`** : les structures (`t_conf` réglages, `t_req` ticket, `t_heap` file,
+`t_dongle`, `t_coder`, `t_sim` toute la simulation) et les prototypes.
+
+**`main.c`**
+- `main` : vérifie les arguments, initialise, lance la simulation, fait le ménage.
+- `run_sim` : note l'heure de départ, crée les threads coders et le monitor.
+- `queue_first_requests` : au départ, inscrit d'abord les coders impairs puis les pairs,
+  pour un démarrage toujours identique.
+- `join_all` : attend la fin de tous les threads (`pthread_join`).
+- `cleanup_sim` : détruit les mutex/sonnettes et libère toute la mémoire.
+
+**`parse.c`**
+- `parse_num` : transforme un texte en nombre ; refuse signes, lettres, vide, dépassement.
+- `parse_scheduler` : accepte seulement `fifo` ou `edf`.
+- `parse_args` : remplit `t_conf` avec les 8 arguments.
+
+**`init.c`**
+- `init_sim` : alloue les tableaux de coders et de dongles.
+- `init_dongles` : crée la file et le mutex de chaque dongle.
+- `init_coders` : donne à chaque coder son numéro, son mutex, sa sonnette, ses dongles.
+- `set_hood` / `hood_add` : calcule les dongles du « quartier » d'un coder (les siens +
+  ceux des voisins), triés par adresse.
+
+**`time.c`**
+- `now_ms` : l'heure actuelle en millisecondes.
+- `sleep_ms` : attendre X ms par petits pas, en s'arrêtant si la simulation finit.
+- `to_timespec` : convertir des ms au format du « réveil » de `pthread_cond_timedwait`.
+
+**`log.c`** (tout sous le même verrou `sim->lock`)
+- `is_stopped` : la simulation est-elle finie ?
+- `next_ticket` : donne un numéro d'arrivée unique (ordre fifo).
+- `log_state` : affiche une ligne `temps coder action`, jamais mélangée, rien après un
+  burnout.
+- `stop_sim` : affiche le burnout, met `stop = 1`, réveille tous les coders.
+
+**`coder.c`**
+- `coder_routine` : la boucle de vie d'un coder (dongles → compile → debug → refactor).
+- `compile` : note l'heure de début, attend, compte +1, rend les dongles.
+
+**`dongle.c`**
+- `enqueue` : prend un ticket et s'inscrit dans la file de ses 2 dongles.
+- `is_free` : le dongle est-il libre (pas pris, cooldown fini) ?
+- `blocked_by` : interdit de passer si on retarderait un voisin prioritaire (backfilling).
+- `try_take` : sous verrou, vérifie tout et prend les 2 dongles d'un coup, ou aucun.
+- `take_dongles` : répète `try_take` en dormant entre deux essais ; avec 1 seul coder,
+  il attend son burnout.
+
+**`sync.c`**
+- `lock_hood` : verrouille les dongles du quartier toujours dans le même ordre (adresse).
+- `wake_coder` : pose le drapeau `wake` et sonne chez un coder.
+- `wait_event` : dort jusqu'à la sonnette, ou jusqu'à la fin d'un cooldown (réveil).
+- `dongle_release` : rend un dongle (`taken = 0`, `free_at = maintenant + cooldown`).
+- `release_dongles` : rend ses 2 dongles et sonne chez ses 2 voisins.
+
+**`heap.c`** (la file de priorité de chaque dongle)
+- `req_before` : qui passe en premier ? plus petite `key`, puis plus petit ticket, puis
+  plus petit id.
+- `heap_push` : ajoute un ticket.
+- `heap_remove` : retire le ticket d'un coder.
+- `sift_up` / `sift_down` : remettent la file en ordre après un ajout ou un retrait.
+
+**`monitor.c`**
+- `monitor_routine` : fait le tour de tous les coders toutes les 0,5 ms ; arrête si
+  burnout ou si tout le monde a assez compilé.
+- `check_coder` : pour un coder, lit (sous sa clé) son dernier compile et son nombre de
+  compiles ; burnout si `maintenant - last_compile > time_to_burnout`.
+
+### Les 4 réponses à connaître par cœur
+
+- **Pourquoi pas de deadlock ?** Un coder prend ses 2 dongles **d'un coup ou aucun**
+  (jamais un seul en attendant l'autre), et les verrous sont toujours pris **dans le même
+  ordre** (par adresse, `lock_hood`).
+- **Pourquoi pas de famine en edf ?** La file sert toujours le coder dont le burnout est
+  le plus proche, et le même ticket est dans les 2 files : le plus urgent est premier
+  partout.
+- **Comment le burnout est affiché à temps ?** Le monitor vérifie toutes les 0,5 ms, donc
+  le burnout est vu en ~1 ms (le sujet autorise 10).
+- **Pourquoi les logs ne se mélangent pas ?** Un seul mutex (`sim->lock`) protège
+  `printf` et `stop` : un seul thread affiche à la fois, et rien après `burned out`.

@@ -954,3 +954,59 @@ Piège : `stop_sim` utilise **2 sortes** de verrous :
 - d'abord **`sim->lock`** (afficher `burned out`, mettre `stop = 1`), comme les 3 autres ;
 - puis sa boucle appelle `wake_coder`, qui prend **`c->lock`, le verrou de chaque
   coder** — un verrou différent, utilisé dans `sync.c`, pas dans `log.c`.
+
+## 15. Recode de soutenance : FIFO → LIFO (à refaire seul à la fin)
+
+### La consigne, en français simple
+
+Le correcteur demande de transformer le scheduler `fifo` en **`lifo`** :
+- **FIFO** (*First In, First Out*) = premier arrivé, premier servi (la file à la
+  boulangerie) ;
+- **LIFO** (*Last In, First Out*) = **dernier arrivé, premier servi** (une pile
+  d'assiettes : on prend celle du dessus, la dernière posée).
+
+Quand plusieurs coders attendent le même dongle, il doit maintenant aller à celui dont
+la demande est arrivée **en dernier**.
+
+Ce que dit la fiche :
+- c'est **normal** que ça rende l'algorithme moins efficace et que les premiers arrivés
+  attendent longtemps (voire burn out) : le but est juste de prouver qu'on sait modifier
+  son scheduler ;
+- le correcteur lance le programme **avant** et **après** la modif avec les mêmes
+  paramètres, par exemple `./codexion 5 3000 200 200 200 10 800 fifo`, et compare
+  l'ordre dans lequel les coders en attente prennent les dongles ;
+- c'est validé si, **à chaque attribution**, le dongle va au coder dont la demande est la
+  plus récente parmi ceux qui attendent, et si le reste marche toujours (pas de dongle
+  dupliqué, logs pas mélangés). Il ne faut pas s'attendre à un ordre parfaitement inversé
+  sur toute la simulation : de nouvelles demandes arrivent sans arrêt ;
+- le correcteur lit le code pour vérifier que le changement est **dans la logique de la
+  file**, pas truqué dans l'affichage.
+
+### La solution : une seule ligne
+
+Dans `src/dongle.c`, fonction `enqueue` :
+```c
+req.seq = next_ticket(c->sim);
+req.key = 0;                     // AVANT
+```
+```c
+req.seq = next_ticket(c->sim);
+req.key = -req.seq;              // APRÈS
+```
+Ne pas toucher au `if (c->sim->cf.edf)` juste en dessous : edf reste identique.
+
+### Pourquoi ça marche
+
+- Le heap sert **la plus petite `key` en premier** (`req_before` dans `heap.c`).
+- Avant, en fifo, `key = 0` pour tous, donc `seq` départageait : le plus petit ticket
+  (le plus ancien) passait d'abord.
+- Avec `key = -seq`, le **plus grand ticket** (le plus récent) a la plus petite `key`
+  (ex : tickets 3, 7, 9 → keys -3, -7, -9 → -9 passe en premier) : c'est du LIFO.
+
+### Tester
+
+```
+make
+./codexion 5 3000 200 200 200 10 800 fifo    # avant la modif, puis après
+```
+L'argument reste `fifo`, comme dans l'exemple de la fiche.

@@ -668,3 +668,267 @@ Distributeur à 5 → je reçois 5, il passe à 6. Sans verrou, deux coders pour
 recevoir tous les deux le 5.
 
 Reste à voir dans `log.c` : `log_state`, `stop_sim`.
+
+## 14. Suite de la session du 02/12 : `log.c` (fin), threads, mutex en vrai
+
+### `next_ticket` : pourquoi le distributeur existe
+
+En **fifo**, le sujet dit « premier arrivé, premier servi ». Il faut savoir qui est arrivé
+avant qui : chaque coder qui demande des dongles prend un numéro (`enqueue` fait
+`req.seq = next_ticket(c->sim);`). Le plus petit numéro passe en premier.
+
+```
+distributeur à 0
+coder 3 demande → reçoit 0 → distributeur à 1
+coder 1 demande → reçoit 1 → distributeur à 2
+coder 5 demande → reçoit 2 → distributeur à 3
+ordre fifo : 3, puis 1, puis 5
+```
+
+`sim->ticket` commence à 0 (le `memset` de `main` met toute la struct à zéro). À la fin,
+il vaut le nombre total de tickets distribués, mais on ne s'en sert jamais : il sert
+seulement à savoir quel numéro donner au suivant.
+
+**Pourquoi le mutex ?** `sim->ticket++` ressemble à une seule action, mais pour le
+processeur ce sont **3 étapes** : lire, +1, écrire.
+
+```
+Sans mutex :
+Coder 1 : lit 5
+Coder 2 : lit 5            ← pas encore changé
+Coder 1 : écrit 6, prend le n°5
+Coder 2 : écrit 6, prend le n°5   ❌ même numéro, le fifo est cassé
+```
+Avec le mutex, chacun fait ses 3 étapes d'un bloc : l'un reçoit 5, l'autre 6.
+
+### `log_state` : afficher une ligne
+
+```c
+sim = c->sim;
+pthread_mutex_lock(&sim->lock);
+if (!sim->stop)
+    printf("%ld %d %s\n", now_ms() - sim->start, c->id, msg);
+pthread_mutex_unlock(&sim->lock);
+```
+
+`msg` n'est pas un champ de struct : c'est un **paramètre**, le texte que **l'appelant**
+donne. Une seule fonction affiche tous les messages :
+```c
+log_state(c, "is debugging");        // dans coder.c
+log_state(c, "has taken a dongle");  // dans dongle.c
+```
+
+Qui affiche quoi :
+```
+printf("%ld %d %s\n",  now_ms() - sim->start,  c->id,  msg);
+         401  1  is debugging
+%ld = un long (le temps), %d = un int (le numéro), %s = un texte (msg)
+```
+Image : un tampon dont la date et le numéro sont remplis automatiquement ; on donne
+juste le texte du trou.
+
+- La clé : un seul coder affiche à la fois, les lignes ne se mélangent jamais.
+- `if (!sim->stop)` : rien ne s'affiche après `burned out`.
+
+### `stop_sim` : arrêter la simulation
+
+Appelée par le **monitor** :
+- burnout → `stop_sim(sim, c)` avec le coder fautif ;
+- tout le monde a assez compilé → `stop_sim(sim, NULL)` (personne n'a burn out).
+
+```c
+pthread_mutex_lock(&sim->lock);
+if (!sim->stop && burned)
+    printf("%ld %d burned out\n", now_ms() - sim->start, burned->id);
+sim->stop = 1;
+pthread_mutex_unlock(&sim->lock);
+i = 0;
+while (i < sim->cf.n)
+    wake_coder(&sim->coders[i++]);   // (écrit en 2 lignes dans le vrai code)
+```
+
+- L'affichage de `burned out` et `stop = 1` se font **sous la même clé** : dès que
+  `burned out` est affiché, `stop` vaut 1, et `log_state` refuse d'afficher quoi que ce
+  soit. Rien ne peut apparaître après.
+- On **réveille tous les coders** : ceux qui dorment en attendant leurs dongles ne
+  vérifient pas `stop`. Sans réveil, ils dormiraient pour toujours et le programme ne
+  finirait jamais. Image : le chef écrit « FERMÉ » au tableau, puis secoue ceux qui font
+  la sieste.
+
+### La condition variable (`pthread_cond_t`) et `wake_coder`
+
+Le **mutex** : un seul thread à la fois touche quelque chose.
+La **condition variable** : **endormir un thread jusqu'à ce qu'un autre le réveille.**
+C'est aussi une struct du système (`<pthread.h>`). Image : une **sonnette**.
+
+```c
+pthread_cond_wait(&cond, &lock);   // je dors jusqu'à ce qu'on sonne
+pthread_cond_signal(&cond);        // je sonne : celui qui dort se réveille
+```
+
+Champs du coder utilisés :
+```c
+typedef struct s_coder
+{
+    int              wake;   // drapeau « quelqu'un m'a réveillé »
+    pthread_mutex_t  lock;   // la clé du coder
+    pthread_cond_t   cond;   // sa sonnette (chaque coder a la sienne)
+    ...
+}   t_coder;
+```
+
+`wake_coder` (`sync.c`) : « je sonne chez ce coder pour qu'il revérifie la situation ».
+```c
+pthread_mutex_lock(&c->lock);     // fonction du système
+c->wake = 1;                      // notre code
+pthread_cond_signal(&c->cond);    // fonction du système
+pthread_mutex_unlock(&c->lock);   // fonction du système
+```
+Utilisée par `stop_sim` (« c'est fini ») et `release_dongles` (« voisins, j'ai rendu mes
+dongles »). Le drapeau `wake` se comprend avec `wait_event` (l'autre côté de la sonnette).
+
+### Nos fonctions vs les fonctions du système
+
+`wake_coder` est **notre** fonction ; elle **assemble** des fonctions du système (comme
+une recette avec des ingrédients achetés au magasin).
+
+Une **fonction du système, c'est juste une fonction C que quelqu'un d'autre a écrite**,
+comme ton `ft_printf` que d'autres pourraient appeler sans voir le code. Elles sont
+déjà compilées dans l'ordi ; `-pthread` dans le Makefile dit « ajoute leurs fonctions à
+mon programme », et `#include <pthread.h>` donne au compilateur leurs déclarations.
+
+Pour les reconnaître dans ce projet : tout ce qui commence par `pthread_`, plus `printf`,
+`malloc`, `free`, `usleep`, `gettimeofday`, `strcmp`, `memset` (la liste « External
+functions » du sujet). Tout le reste est à nous, dans `src/`.
+
+### Pourquoi « pthread » ? C'est quoi un thread ?
+
+**pthread** = **P**OSIX **thread**s. POSIX est une norme commune à Linux et macOS ;
+*thread* = « fil » d'exécution.
+
+Le programme est une **cuisine**, un thread est **un cuisinier** qui suit sa recette
+ligne par ligne. `./codexion 5 …` = 7 cuisiniers en même temps (5 coders + le monitor +
+`main`), qui partagent les mêmes ustensiles (la mémoire, `sim`, l'écran) — d'où les mutex.
+
+Le **système d'exploitation** fait tourner les threads : il donne un peu de processeur à
+l'un, puis à l'autre, des milliers de fois par seconde (le **planificateur**).
+
+**« Endormir » un thread** : le système range chaque thread dans une liste.
+```
+PRÊTS à travailler          ENDORMIS (en attente)
+[coder 1] [coder 3]         [coder 2 : attend une sonnette]
+[monitor]                   [coder 4 : attend une sonnette]
+```
+Seuls les PRÊTS reçoivent du processeur. Un thread endormi est figé sur sa ligne et ne
+consomme rien.
+- `usleep(500)` : « mets-moi de côté 0,5 ms » ;
+- `pthread_cond_wait` : « mets-moi de côté jusqu'à ce qu'on sonne » ;
+- `pthread_cond_signal` : « remets celui qui dort sur cette sonnette dans les PRÊTS ».
+Seul le système peut déplacer un thread d'une liste à l'autre.
+
+### Le mutex en vrai : l'expérience du compteur
+
+Programme de démo (variables globales juste pour la démo, interdites dans codexion) :
+2 threads ajoutent chacun 1 au même compteur, 1 000 000 de fois. Attendu : 2 000 000.
+
+```c
+void	*travail(void *arg)
+{
+	int	i;
+
+	(void)arg;
+	i = 0;
+	while (i < 1000000)
+	{
+		if (avec_mutex)
+			pthread_mutex_lock(&lock);
+		compteur++;
+		if (avec_mutex)
+			pthread_mutex_unlock(&lock);
+		i++;
+	}
+	return (NULL);
+}
+```
+
+Résultat réel :
+```
+SANS mutex : compteur = 1042484   ❌
+SANS mutex : compteur = 1023559   ❌
+SANS mutex : compteur = 1046386   ❌
+AVEC mutex : compteur = 2000000   ✓
+AVEC mutex : compteur = 2000000   ✓
+AVEC mutex : compteur = 2000000   ✓
+```
+Sans mutex, il manque presque 1 million, et le résultat change à chaque fois :
+`compteur++` = lire, +1, écrire, et les deux threads se marchent dessus.
+
+### C'est quoi `lock` et `pthread_mutex_t` ?
+
+`pthread_mutex_t lock;` est **une variable**, comme `int compteur;`, mais d'un autre type :
+```
+┌──────────────┐   ┌────────────────────────┐
+│ compteur     │   │ lock                   │
+│   500        │   │   état : LIBRE         │
+└──────────────┘   │   qui attend : personne │
+                   └────────────────────────┘
+```
+
+On passe **`&lock`** (l'adresse) aux fonctions du système, parce qu'elles doivent
+**modifier** la boîte (LIBRE ↔ PRIS) — exactement comme `gettimeofday(&tv, NULL)`.
+
+```c
+pthread_mutex_t lock;              // 1. la boîte existe, pas prête
+pthread_mutex_init(&lock, NULL);   // 2. le système la prépare : LIBRE
+pthread_mutex_lock(&lock);         // 3. → PRIS
+pthread_mutex_unlock(&lock);       // 4. → LIBRE
+pthread_mutex_destroy(&lock);      // 5. nettoyée
+```
+Les deux threads utilisent **la même boîte** : c'est pour ça qu'ils se bloquent.
+
+`pthread_mutex_t` est **un typedef de struct**, comme ton `t_coder`. Sa vraie définition
+sur macOS (`_pthread_types.h`) :
+```c
+struct _opaque_pthread_mutex_t {
+	long __sig;           // vérifie que le mutex a été initialisé
+	char __opaque[56];    // 56 octets de « boîte noire »
+};
+typedef struct _opaque_pthread_mutex_t __darwin_pthread_mutex_t;
+typedef __darwin_pthread_mutex_t pthread_mutex_t;
+```
+« Opaque » : on ne sait pas ce qu'il y a dedans, et c'est voulu. On n'y touche jamais
+directement, seulement via `pthread_mutex_lock`, `unlock`, etc.
+
+### LA clé : le thread reste coincé DANS `pthread_mutex_lock`
+
+**`pthread_mutex_lock` est une fonction qui peut ne pas rendre la main tout de suite.**
+Si le verrou est PRIS, le thread reste bloqué à l'intérieur de l'appel, sur cette ligne,
+jusqu'à l'`unlock` de l'autre.
+
+```c
+pthread_mutex_lock(&lock);     // ligne A
+compteur++;                    // ligne B
+pthread_mutex_unlock(&lock);   // ligne C
+```
+
+```
+       verrou   compteur   Thread 1                     Thread 2
+t=1    LIBRE    500        A : lock() → LIBRE, passe
+                           à PRIS, la fonction se
+                           termine tout de suite
+t=2    PRIS     500        B : compteur++ (500 → 501)   A : lock() → PRIS : la
+                                                        fonction NE SE TERMINE PAS,
+                                                        Thread 2 est coincé dedans
+t=3    PRIS     501        C : unlock() → LIBRE,        (toujours coincé)
+                           prévient Thread 2
+t=4    PRIS     501                                     lock() se termine enfin
+t=5    PRIS     502                                     B : compteur++ (501 → 502) ✓
+t=6    LIBRE    502                                     C : unlock()
+```
+Thread 2 ne peut pas atteindre la ligne B tant que Thread 1 n'a pas fini : il lit 501,
+pas 500, aucun +1 n'est perdu. Sans la ligne A, les deux arrivent à B en même temps.
+
+Dans codexion, c'est pareil : un coder qui veut afficher pendant qu'un autre affiche
+reste coincé dans `pthread_mutex_lock(&sim->lock)` jusqu'à l'`unlock` de l'autre.
+
+`log.c` est terminé. Prochaines étapes : `monitor.c`, puis `sync.c` (`wait_event`).
